@@ -1,0 +1,185 @@
+rules_version = '2';
+
+// ════════════════════════════════════════════════════════════════════
+//  DerivativesLab · Price Discovery — Firestore Security Rules
+//
+//  THREAT MODEL
+//  The matching engine runs client-side in the INSTRUCTOR's browser, and
+//  students write their own orders directly to Firestore. Without these
+//  rules (and the auth wiring in pd-firebase.js), the public web API key
+//  lets ANY student open devtools and: read the hidden fundamental value,
+//  forge fills, set their own P&L to ₹1 crore, cancel classmates' orders,
+//  or wipe a game. These rules close all of that.
+//
+//  IDENTITY
+//  Every client signs in with Firebase Anonymous Auth (see _ensureAuth()
+//  in pd-firebase.js) so request.auth.uid exists.
+//    • A STUDENT's identity == their auth.uid == their student doc id AND
+//      the traderId on their orders. They can only act as themselves.
+//    • The INSTRUCTOR is whoever created the game; their uid is stored on
+//      the game doc as `ownerUid`. Only the owner can write fills, trades,
+//      market data, game status and student P&L.
+//
+//  RESIDUAL LIMITATION (be honest with yourself about this)
+//  Anonymous auth is open — anyone can obtain a uid. That's fine: the rules
+//  bind each uid to only its own orders/profile, so the WORST a student can
+//  do is place and cancel their OWN orders (which is the whole point). They
+//  cannot forge fills, edit P&L, read secrets, or touch anyone else.
+//  For a real cohort, have the INSTRUCTOR sign in with a persistent account
+//  (Google/email) so their ownerUid survives a cleared cache — an anonymous
+//  uid resets and would orphan control of the game.
+// ════════════════════════════════════════════════════════════════════
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── helpers ──────────────────────────────────────────────────────
+    function signedIn() {
+      return request.auth != null;
+    }
+    function game(gid) {
+      return get(/databases/$(database)/documents/games/$(gid)).data;
+    }
+    function isOwner(gid) {
+      return signedIn() && request.auth.uid == game(gid).ownerUid;
+    }
+    // keys that changed between the existing doc and the incoming write
+    function changedKeys() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    // ── GAMES ────────────────────────────────────────────────────────
+    // Public game state is world-readable to signed-in clients (the join
+    // screen and projector need it). Secrets live in games/{gid}/private/**
+    // which students can never read (see below), so nothing sensitive
+    // should ever be stored on the game doc itself.
+    match /games/{gid} {
+      allow read: if signedIn();
+
+      // creator must stamp themselves as owner
+      allow create: if signedIn()
+                    && request.resource.data.ownerUid == request.auth.uid;
+
+      // only the owner can mutate or delete the game
+      allow update, delete: if isOwner(gid);
+
+      // ── ORDERS ─────────────────────────────────────────────────────
+      // Student places an order AS THEMSELVES, fresh/open, unfilled.
+      match /orders/{orderId} {
+        allow read: if signedIn();
+
+        allow create: if signedIn()
+          && request.resource.data.traderId == request.auth.uid
+          && request.resource.data.status == 'open'
+          && request.resource.data.originalQty is number
+          && request.resource.data.originalQty >= 1
+          && request.resource.data.remainingQty == request.resource.data.originalQty
+          && request.resource.data.side in ['buy', 'sell']
+          && request.resource.data.type in ['limit', 'market'];
+
+        // Two legitimate updaters:
+        //  (a) the OWNER's matching engine — fills/partials (any fields), and
+        //  (b) the ORDER's OWNER cancelling — status→cancelled, qty→0 only.
+        allow update: if isOwner(gid)
+          || (
+               signedIn()
+               && resource.data.traderId == request.auth.uid
+               && request.resource.data.status == 'cancelled'
+               && request.resource.data.remainingQty == 0
+               // a student may ONLY flip these fields when cancelling
+               && changedKeys().hasOnly(
+                    ['status', 'remainingQty', 'cancelledAt', 'updatedAt'])
+             );
+
+        allow delete: if isOwner(gid);
+      }
+
+      // ── TRADES ─────────────────────────────────────────────────────
+      // Fills are the ledger of truth. Only the owner's engine writes them;
+      // nobody may edit or delete a printed trade.
+      match /trades/{tradeId} {
+        allow read: if signedIn();
+        allow create: if isOwner(gid);
+        allow update, delete: if false;
+      }
+
+      // ── STUDENTS ───────────────────────────────────────────────────
+      // A student owns ONLY their own profile doc (id == their uid) and may
+      // write ONLY presentation fields on it. Position, avg price, P&L and
+      // capital are owner-engine-only — this is what stops P&L forgery.
+      match /students/{studentId} {
+        allow read: if signedIn();
+
+        allow create: if signedIn()
+          && studentId == request.auth.uid
+          && request.resource.data.netPosition == 0
+          && request.resource.data.realisedPnl == 0
+          && request.resource.data.unrealisedPnl == 0;
+
+        allow update: if isOwner(gid)
+          || (
+               signedIn()
+               && studentId == request.auth.uid
+               && changedKeys().hasOnly(['name', 'rollNo', 'isConnected'])
+             );
+
+        allow delete: if isOwner(gid);
+      }
+
+      // ── NEWS ASSIGNMENTS (private, per-student) ────────────────────
+      // The instructor deals one headline to each student here. A student
+      // may read ONLY their own assignment; nobody but the owner writes.
+      // This is what keeps the news distribution hidden from classmates.
+      match /assignments/{studentId} {
+        allow read:  if signedIn() && (request.auth.uid == studentId || isOwner(gid));
+        allow write: if isOwner(gid);
+      }
+
+      // ── MARKET DATA ────────────────────────────────────────────────
+      match /marketData/{doc} {
+        allow read: if signedIn();
+        allow write: if isOwner(gid);
+      }
+
+      // ── ANNOUNCEMENTS ──────────────────────────────────────────────
+      match /announcements/{doc} {
+        allow read: if signedIn();
+        allow write: if isOwner(gid);
+      }
+
+      // ── CAPITAL LOG (instructor audit trail) ───────────────────────
+      match /capitalLog/{doc} {
+        allow read, write: if isOwner(gid);
+      }
+
+      // ── PRIVATE / SECRETS ──────────────────────────────────────────
+      // Fundamental value, settlement targets, per-round scripts, etc.
+      // Firestore cannot hide a single FIELD inside a readable doc, so any
+      // value students must not see lives HERE and is owner-only.
+      // (See setSecret()/getSecret() in pd-firebase.js.)
+      match /private/{doc} {
+        allow read, write: if isOwner(gid);
+      }
+    }
+
+    // ── QUIZ SCORES (m1-quiz.html gradebook) ─────────────────────────
+    // m1-quiz writes a score here WITHOUT signing in, so we allow an
+    // unauthenticated CREATE but validate the shape to deter junk writes.
+    // Scores are write-once: no client reads (view them in the Firebase
+    // Console → Firestore → quizScores), no edits, no deletes. This keeps
+    // the quiz working with zero code changes. If you'd rather require
+    // sign-in here too, say so — it's a one-line addition to m1-quiz.
+    match /quizScores/{doc} {
+      allow create: if request.resource.data.score is number
+                    && request.resource.data.total is number
+                    && request.resource.data.pct   is number
+                    && request.resource.data.score >= 0
+                    && request.resource.data.score <= request.resource.data.total
+                    && request.resource.data.pct   >= 0
+                    && request.resource.data.pct   <= 100;
+      allow read, update, delete: if false;
+    }
+
+    // Everything not matched above is denied by default.
+  }
+}
