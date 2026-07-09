@@ -234,17 +234,37 @@ body{font-family:var(--sans);background:var(--bg);color:var(--text);min-height:1
     <div id="myNewsCard" style="border-radius:12px;padding:14px 16px;background:var(--bg3);border:1px solid var(--border);border-left:4px solid var(--text3)">
       <div id="myNewsTag" style="font-family:var(--mono);font-size:0.62rem;letter-spacing:0.08em;text-transform:uppercase;margin-bottom:6px;color:var(--text3)">—</div>
       <div id="myNewsHeadline" style="font-size:0.95rem;line-height:1.5;color:var(--text)">—</div>
-      <div style="font-family:var(--mono);font-size:0.56rem;color:var(--text3);margin-top:9px">Only you can see this. Other traders have different information.</div>
+      <div style="font-family:var(--mono);font-size:0.56rem;color:var(--text3);margin-top:9px">Only you can see this. Other traders may have different information.</div>
     </div>
+    <div id="myNewsHistory" style="margin-top:8px"></div>
   </div>
 
   <!-- My position -->
   <div class="sec">
     <div class="sec-lbl">My position</div>
-    <div class="my-grid">
-      <div class="mg-box"><div class="mg-val" id="myCapital">—</div><div class="mg-lbl">Capital</div></div>
-      <div class="mg-box"><div class="mg-val" id="myPosition" style="color:var(--text3)">Flat</div><div class="mg-lbl">Position</div></div>
-      <div class="mg-box"><div class="mg-val" id="myPnL">—</div><div class="mg-lbl">P&amp;L</div></div>
+    <div class="order-tabs">
+      <div class="ot al" id="ptSummary" onclick="setPosTab('summary')">📊 Summary</div>
+      <div class="ot" id="ptTrades" onclick="setPosTab('trades')">🧾 My Trades</div>
+    </div>
+    <div id="posSummaryPane">
+      <div class="my-grid">
+        <div class="mg-box"><div class="mg-val" id="myCapital">—</div><div class="mg-lbl">Capital</div></div>
+        <div class="mg-box"><div class="mg-val" id="myPosition" style="color:var(--text3)">Flat</div><div class="mg-lbl">Position</div></div>
+        <div class="mg-box"><div class="mg-val" id="myPnL">—</div><div class="mg-lbl">Total P&amp;L</div></div>
+      </div>
+      <div class="my-grid" style="margin-top:8px">
+        <div class="mg-box"><div class="mg-val" id="myAvgPrice">—</div><div class="mg-lbl">Avg Price</div></div>
+        <div class="mg-box"><div class="mg-val" id="myUnrealised">—</div><div class="mg-lbl">Unrealised</div></div>
+        <div class="mg-box"><div class="mg-val" id="myRealised">—</div><div class="mg-lbl">Realised</div></div>
+      </div>
+    </div>
+    <div id="posTradesPane" style="display:none">
+      <div style="overflow-x:auto">
+        <table class="blot-tbl">
+          <thead><tr><th>Time</th><th>Side</th><th>Price</th><th>Qty</th><th>Value</th></tr></thead>
+          <tbody id="myTradesBody"></tbody>
+        </table>
+      </div>
     </div>
   </div>
 
@@ -369,16 +389,29 @@ async function doJoin(){
   PD.subscribeMyNews(renderMyNews);   // private news dealt by the instructor
 }
 
-/* ── PRIVATE NEWS CARD ── */
+/* ── PRIVATE NEWS CARD (current + previously received) ── */
+const NEWS_COL={xpos:'#16c784',pos:'#4ade80',flat:'var(--text3)',neg:'#f87171',xneg:'#ef4444'};
 function renderMyNews(a){
   const sec=document.getElementById('myNewsSec');
   if(!a){ sec.style.display='none'; return; }
-  const col={xpos:'#16c784',pos:'#4ade80',flat:'var(--text3)',neg:'#f87171',xneg:'#ef4444'}[a.sentiment]||'var(--text3)';
+  const col=NEWS_COL[a.sentiment]||'var(--text3)';
   document.getElementById('myNewsCard').style.borderLeftColor=col;
   const tag=document.getElementById('myNewsTag');
-  tag.textContent='📰 '+(a.label||a.sentiment||'News');
+  tag.textContent='📰 '+(a.label||a.sentiment||'News')+' · latest';
   tag.style.color=col;
   document.getElementById('myNewsHeadline').textContent=a.headline||'';
+  // History: everything received before the current card, newest first
+  const histEl=document.getElementById('myNewsHistory');
+  const hist=Array.isArray(a.history)?a.history.slice(0,-1).reverse():[];
+  histEl.innerHTML = hist.length ? `
+    <div style="font-family:var(--mono);font-size:0.56rem;color:var(--text3);text-transform:uppercase;letter-spacing:0.06em;margin:2px 0 6px">Earlier news you received</div>`
+    + hist.map(h=>{
+      const c=NEWS_COL[h.sentiment]||'var(--text3)';
+      return `<div style="border-radius:9px;padding:8px 12px;margin-bottom:5px;background:var(--bg3);border:1px solid var(--border);border-left:3px solid ${c};opacity:0.75">
+        <div style="font-family:var(--mono);font-size:0.56rem;text-transform:uppercase;letter-spacing:0.06em;color:${c};margin-bottom:3px">${h.label||h.sentiment||''}</div>
+        <div style="font-size:0.8rem;line-height:1.45;color:var(--text2)">${(h.headline||'').replace(/</g,'&lt;')}</div>
+      </div>`;
+    }).join('') : '';
   sec.style.display='block';
 }
 
@@ -410,6 +443,7 @@ function onState(data){
   updateHeader(data);
   updateContractInfo(data);
   updateMyStatus(data);
+  renderMyTrades(data);
   renderOB(data.orderBook||{bids:[],asks:[]}, data);
   renderBlotter(data);
   updatePriceHint(data.orderBook||{bids:[],asks:[]});
@@ -501,6 +535,47 @@ function updateMyStatus(data){
   pel.style.color=pos===0?'var(--text3)':pos>0?'var(--green)':'var(--red)';
   const pl=document.getElementById('myPnL');
   pl.textContent=fmtSign(pnl); pl.style.color=pnl>=0?'var(--green)':'var(--red)';
+  // Detail row: avg price + P&L breakdown
+  document.getElementById('myAvgPrice').textContent=pos!==0&&avg?fmtRs(Math.round(avg)):'—';
+  const uel=document.getElementById('myUnrealised');
+  uel.textContent=pos!==0?fmtSign(unrealised):'—';
+  uel.style.color=pos===0?'var(--text3)':unrealised>=0?'var(--green)':'var(--red)';
+  const rel=document.getElementById('myRealised');
+  const realised=me.realisedPnl||0;
+  rel.textContent=fmtSign(realised);
+  rel.style.color=realised>=0?'var(--green)':'var(--red)';
+}
+
+/* ── POSITION TABS + MY TRADES ── */
+let posTab='summary';
+function setPosTab(t){
+  posTab=t;
+  document.getElementById('ptSummary').className='ot'+(t==='summary'?' al':'');
+  document.getElementById('ptTrades').className='ot'+(t==='trades'?' al':'');
+  document.getElementById('posSummaryPane').style.display=t==='summary'?'block':'none';
+  document.getElementById('posTradesPane').style.display=t==='trades'?'block':'none';
+}
+function renderMyTrades(data){
+  const body=document.getElementById('myTradesBody'); if(!body) return;
+  const mine=(data.trades||[]).filter(t=>t.buyTraderId===session.studentId||t.sellTraderId===session.studentId);
+  if(!mine.length){
+    body.innerHTML='<tr><td colspan="5" class="blot-empty">No trades yet — your fills will appear here.</td></tr>';
+    document.getElementById('ptTrades').textContent='🧾 My Trades';
+    return;
+  }
+  document.getElementById('ptTrades').textContent=`🧾 My Trades (${mine.length})`;
+  body.innerHTML=mine.map(t=>{
+    const isBuy=t.buyTraderId===session.studentId;
+    const ts=t.executedAt?.seconds?new Date(t.executedAt.seconds*1000):null;
+    const time=ts?ts.toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):'—';
+    return `<tr>
+      <td style="font-family:var(--mono);font-size:0.7rem;color:var(--text3)">${time}</td>
+      <td style="color:${isBuy?'var(--green)':'var(--red)'};font-weight:600">${isBuy?'BUY':'SELL'}</td>
+      <td style="font-family:var(--mono)">${fmtRs(t.price)}</td>
+      <td style="font-family:var(--mono)">${fmt(t.qty)}</td>
+      <td style="font-family:var(--mono);color:var(--text2)">${fmtRs(t.price*t.qty)}</td>
+    </tr>`;
+  }).join('');
 }
 
 function updateSubmitEnabled(status){ document.getElementById('submitBtn').disabled=(status!=='open'); }
