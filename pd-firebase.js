@@ -22,6 +22,8 @@ const PD = (() => {
   let _cycleRunning = false; // FIX-1: guard so cycles never overlap
   let _joinedGameId = null;  // FIX-4: game the student explicitly joined
   let _authReady = null;     // FIX-5: cached anonymous-auth bootstrap promise
+  let _lastBookOrders = [];  // latest open/partial orders (for order-flow impact)
+  let _impactTimer = null;   // periodic order-flow price-impact tick
 
   function db() {
     if (!_db) _db = firebase.firestore();
@@ -152,14 +154,86 @@ const PD = (() => {
       // cache until the server confirms it, which would break price-TIME
       // priority. 'estimate' fills it with the local clock so ordering holds.
       const orders = snap.docs.map(d => ({ id: d.id, ...d.data({ serverTimestamps: 'estimate' }) }));
+      _lastBookOrders = orders;               // cache for order-flow price impact
       await _runMatchingCycle(orders);
     });
+
+    // Order-flow price impact: every few seconds, nudge the price toward
+    // the side with more resting demand/supply (see _applyOrderFlowImpact).
+    if (_impactTimer) clearInterval(_impactTimer);
+    _impactTimer = setInterval(_applyOrderFlowImpact, 4000);
   }
 
   function stopMatching() {
     _matching = false;
     if (_matchUnsub) { _matchUnsub(); _matchUnsub = null; }
+    if (_impactTimer) { clearInterval(_impactTimer); _impactTimer = null; }
+    _lastBookOrders = [];
     console.log('[PD Matching] Engine stopped');
+  }
+
+  /* ── ORDER-FLOW PRICE IMPACT ──────────────────────────────────────────
+     Trades still set LTP exactly (in _executeTrade). But when the book is
+     one-sided — lots of buyers, few sellers — the price should drift even
+     BEFORE a trade prints, so students see their aggregate buying/selling
+     pressure move the market. Every tick:
+       imbalance = (bidQty − askQty) / (bidQty + askQty)   ∈ [−1, +1]
+     and LTP drifts by up to ±0.4% of itself per tick, clamped so an
+     upward drift never jumps over the best ask and a downward drift never
+     falls through the best bid (a trade would print there instead).
+     Runs only in the instructor's browser while the round is open. */
+  async function _applyOrderFlowImpact() {
+    if (!_matching || !_gameId || _cycleRunning) return;
+    try {
+      const gameSnap = await db().doc(`games/${_gameId}`).get();
+      if (!gameSnap.exists || gameSnap.data().status !== 'open') return;
+
+      let bidQty = 0, askQty = 0, bestBid = null, bestAsk = null;
+      _lastBookOrders.forEach(o => {
+        const q = o.remainingQty ?? o.originalQty ?? 0;
+        if (q <= 0) return;
+        if (o.side === 'buy') {
+          bidQty += q;
+          if (o.type !== 'market' && o.price) bestBid = Math.max(bestBid ?? 0, o.price);
+        } else {
+          askQty += q;
+          if (o.type !== 'market' && o.price) bestAsk = (bestAsk == null) ? o.price : Math.min(bestAsk, o.price);
+        }
+      });
+
+      const total = bidQty + askQty;
+      if (!total) return;
+      const imb = (bidQty - askQty) / total;
+      if (Math.abs(imb) < 0.2) return;            // roughly balanced → no drift
+
+      const mktRef  = db().doc(`games/${_gameId}/marketData/current`);
+      const mktSnap = await mktRef.get();
+      const mkt = mktSnap.exists ? mktSnap.data() : {};
+      const ltp = mkt.ltp || gameSnap.data().spotPrice || 0;
+      if (!ltp) return;
+
+      const K = 0.004;                            // max ±0.4% drift per tick
+      let next = Math.round(ltp * (1 + imb * K));
+      if (next === ltp) next = ltp + (imb > 0 ? 1 : -1);  // guarantee ≥ ₹1 move
+      if (next < 1) return;
+
+      // Don't drift through the quoted book
+      if (imb > 0 && bestAsk != null) next = Math.min(next, bestAsk);
+      if (imb < 0 && bestBid != null) next = Math.max(next, bestBid);
+      if (next === ltp) return;
+
+      await mktRef.set({
+        ltp:  next,
+        open: mkt.open || next,
+        high: Math.max(mkt.high || 0, next),
+        low:  mkt.low ? Math.min(mkt.low, next) : next,
+        lastMoveSource: 'orderflow',
+        lastUpdated: firebase.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
+
+      // Every open position marks to the drifted price
+      await _recomputeAllUnrealised(next);
+    } catch(e) { console.warn('[PD Impact]', e.message); }
   }
 
   async function _runMatchingCycle(orders) {
@@ -690,12 +764,15 @@ const PD = (() => {
     } catch(e) { return null; }
   }
 
-  /* ── DISTRIBUTED NEWS (private, asymmetric information) ─────────────
+  /* ── DISTRIBUTED NEWS (private, rotating, no repeats) ────────────────
      The instructor defines 5 sentiment-tagged headlines (owner-only, in
-     private/news). On release, each student is dealt ONE at random (fully
-     random → uneven groups), written to assignments/{uid} — readable only
-     by that student and the instructor. Students see only their own card;
-     the market price emerges from their aggregate biased trading. */
+     private/news). Each RELEASE deals every student ONE random headline
+     they have NOT received before (tracked via seenIds on their assignment
+     doc). Click release repeatedly and every student cycles through all 5
+     items, each in their own random order, never seeing the same one twice.
+     Assignments live at assignments/{uid} — readable only by that student
+     and the instructor. `history` keeps everything a student has received
+     so the student page can show past news alongside the current card. */
   async function saveNews(items) {
     if (!_gameId) return { error: 'No game' };
     try {
@@ -721,23 +798,44 @@ const PD = (() => {
       if (!items || !items.length) return { error: 'Save the news items first' };
       const studs = await db().collection(`games/${_gameId}/students`).get();
       if (studs.empty) return { error: 'No students have joined yet' };
+
+      // Existing assignments carry each student's seen-history
+      const asgSnap = await db().collection(`games/${_gameId}/assignments`).get();
+      const prev = {};
+      asgSnap.forEach(d => { prev[d.id] = d.data(); });
+
       const batch = db().batch();
       const counts = {};
+      let dealt = 0, exhausted = 0;
+
       studs.forEach(doc => {
-        const pick = items[Math.floor(Math.random() * items.length)]; // fully random
+        const p    = prev[doc.id] || {};
+        const seen = Array.isArray(p.seenIds) ? p.seenIds : [];
+        const unseen = items.filter(i => !seen.includes(i.id));
+        if (!unseen.length) { exhausted++; return; }   // already received all items
+
+        const pick = unseen[Math.floor(Math.random() * unseen.length)];
         counts[pick.id] = (counts[pick.id] || 0) + 1;
-        batch.set(db().doc(`games/${_gameId}/assignments/${doc.id}`), {
-          studentId: doc.id,
-          name:      doc.data().name || doc.id,
+        dealt++;
+
+        const entry = {
           newsId:    pick.id,
           sentiment: pick.sentiment,
           label:     pick.label || '',
-          headline:  pick.headline || '',
+          headline:  pick.headline || ''
+        };
+        batch.set(db().doc(`games/${_gameId}/assignments/${doc.id}`), {
+          studentId: doc.id,
+          name:      doc.data().name || doc.id,
+          ...entry,
+          seenIds:   [...seen, pick.id],
+          history:   [...(Array.isArray(p.history) ? p.history : []), entry],
           releasedAt: firebase.firestore.FieldValue.serverTimestamp()
         });
       });
-      await batch.commit();
-      return { ok: true, dealt: studs.size, counts };
+
+      if (dealt) await batch.commit();
+      return { ok: true, dealt, exhausted, totalItems: items.length, counts };
     } catch(e) { return { error: e.message }; }
   }
   async function clearNews() {
